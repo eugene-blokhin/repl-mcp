@@ -16,6 +16,7 @@ from .repl_engine import REPLEngine  # noqa: F401  (re-export for tests/embedder
 from .mcp_client_wrapper import MCPClientWrapper
 from .kernel.supervisor import KernelSupervisor
 from .mcp_config import ALL_SCOPES, discover_servers
+from .session_logger import SessionLogger
 
 # Global instances
 mcp_wrapper: Optional[MCPClientWrapper] = None
@@ -99,6 +100,7 @@ def create_server_lifespan(
     autoconnect_enabled: bool,
     logger: logging.Logger,
     scopes: tuple[str, ...] = ALL_SCOPES,
+    session_logger: Optional[SessionLogger] = None,
 ):
     """
     Factory to create a lifespan function with captured config.
@@ -108,6 +110,7 @@ def create_server_lifespan(
         autoconnect_enabled: Whether the mcp bridge is available at all
         logger: Logger instance for output
         scopes: config scopes to discover (see mcp_config.ALL_SCOPES)
+        session_logger: Optional SessionLogger instance for replay logging
 
     Returns:
         Async context manager for server lifespan
@@ -120,6 +123,11 @@ def create_server_lifespan(
 
         # --- STARTUP ---
         logger.info("Initializing REPL MCP server...")
+
+        if session_logger is not None:
+            log_path = session_logger.open_session()
+            if log_path is not None:
+                logger.info("Session log: %s", log_path)
 
         mcp_wrapper = MCPClientWrapper()
 
@@ -170,6 +178,8 @@ def create_server_lifespan(
         if mcp_wrapper:
             # Async form: we are on the server's event loop here
             await mcp_wrapper.disconnect_async()
+        if session_logger is not None:
+            session_logger.close()
 
     return server_lifespan
 
@@ -179,6 +189,7 @@ def create_server(
     autoconnect: bool = True,
     logger: logging.Logger = None,
     scopes: tuple[str, ...] = ALL_SCOPES,
+    log_dir: Optional[Path] = Path("repl_sessions"),
 ) -> FastMCP:
     """
     Create and configure the FastMCP server.
@@ -188,6 +199,7 @@ def create_server(
         autoconnect: Whether the mcp bridge is enabled
         logger: Logger instance for output
         scopes: config scopes to discover (see mcp_config.ALL_SCOPES)
+        log_dir: Directory for session replay logs (None to disable)
 
     Returns:
         Configured FastMCP server instance
@@ -195,10 +207,16 @@ def create_server(
     # Create lifespan
     if logger is None:
         logger = logging.getLogger(__name__)
-    lifespan = create_server_lifespan(config_path, autoconnect, logger, scopes)
+
+    sl = SessionLogger(log_dir) if log_dir is not None else None
+    lifespan = create_server_lifespan(config_path, autoconnect, logger, scopes, sl)
 
     # Create server with lifespan
     mcp_server = FastMCP("python-repl", lifespan=lifespan)
+
+    # cell_index tracks the 1-based call counter for the current session;
+    # it lives here so it is scoped to the server instance (not a global).
+    cell_index = 0
 
     # Register tools
     #
@@ -251,6 +269,12 @@ def create_server(
         Returns:
             Plain text output (stdout, return value, or error message)
         """
+        nonlocal cell_index
+        if reset:
+            cell_index = 0
+        cell_index += 1
+        if sl is not None:
+            sl.log_cell(code, cell_index, reset=reset)
         result = await kernel.execute(code, timeout=timeout, reset=reset)
         return str(result)
 
@@ -290,6 +314,17 @@ def main():
         action="store_true",
         help="Enable debug logging (logs to stderr)",
     )
+    parser.add_argument(
+        "--log-dir",
+        type=Path,
+        default=Path("repl_sessions"),
+        help="Directory for session replay logs (default: repl_sessions/)",
+    )
+    parser.add_argument(
+        "--no-session-log",
+        action="store_true",
+        help="Disable session replay logging (alias for --log-dir none)",
+    )
 
     args = parser.parse_args()
 
@@ -298,12 +333,15 @@ def main():
 
     scopes = parse_scopes(args.mcp_scope)
 
+    log_dir = None if args.no_session_log else args.log_dir
+
     # Create server with lifespan (initialization happens automatically)
     mcp_server = create_server(
         config_path=args.config,
         autoconnect=not args.no_autoconnect,
         logger=logger,
         scopes=scopes,
+        log_dir=log_dir,
     )
 
     # Run server
